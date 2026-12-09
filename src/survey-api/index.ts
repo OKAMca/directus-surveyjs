@@ -3,9 +3,19 @@ import { Readable } from 'node:stream'
 import { defineEndpoint } from '@directus/extensions-sdk'
 import { isEmpty } from 'lodash'
 
-const MAX_FILE_BYTES = 10 * 1024 * 1024
+const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024
+const BYTE_UNITS: Record<string, number> = { b: 1, kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3 }
 const ALLOWED_FILE_TYPE = /^(image|video)\//
 const DATA_URL = /^data:([^;,]+);base64,([A-Za-z0-9+/=]*)$/
+
+// Reads sizes the way Directus reads MAX_PAYLOAD_SIZE: a byte count or a number with a unit, like 10mb.
+const parseByteSize = (value: unknown) => {
+  if (typeof value === 'number') return value > 0 ? value : null
+  const match = /^(\d+(?:\.\d+)?)\s*(b|kb|mb|gb)?$/i.exec(String(value ?? '').trim())
+  const unit = BYTE_UNITS[(match?.[2] ?? 'b').toLowerCase()]
+  const size = match && unit ? Math.floor(Number(match[1]) * unit) : 0
+  return size > 0 ? size : null
+}
 
 type SurveyFile = { name: string, type: string, content: string }
 
@@ -67,7 +77,7 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
     }
 
     const buffer = Buffer.from(match[2] ?? '', 'base64')
-    if (buffer.length > MAX_FILE_BYTES) {
+    if (buffer.length > (parseByteSize(env['MAX_PAYLOAD_SIZE']) ?? DEFAULT_MAX_FILE_BYTES)) {
       throw new FileFieldError('This file is too large.')
     }
 

@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The submission endpoint now creates a Directus file from the answer and stores
   its id in the file field. The file is created without the submitter's
   permissions, so the public role needs no create access on `directus_files`.
-  Only one image or video of at most 10 MB is accepted per file field.
+  Only one image or video is accepted per file field, up to the instance's
+  `MAX_PAYLOAD_SIZE` (10 MB when that cannot be read).
 
 ## 1.1.2
 

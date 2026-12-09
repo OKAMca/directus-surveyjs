@@ -215,7 +215,7 @@ describe('survey-api with a file answer', () => {
   const toDataUrl = (type: string, bytes: Buffer) => `data:${type};base64,${bytes.toString('base64')}`
   const surveyFile = (type = 'image/png', bytes = Buffer.from('png')) => ({ name: 'photo.png', type, content: toDataUrl(type, bytes) })
 
-  const setup = () => {
+  const setup = (env: Record<string, unknown> = {}) => {
     const created: unknown[] = []
     const uploads: { options: unknown, data: unknown, bytes: Buffer }[] = []
     class SubmissionItemsService {
@@ -237,7 +237,7 @@ describe('survey-api with a file answer', () => {
     }
     const { routes } = mountRoutes(SubmissionItemsService, async () => schema, {
       FilesService: FakeFilesService,
-      env: { STORAGE_LOCATIONS: 's3,local' },
+      env: { STORAGE_LOCATIONS: 's3,local', ...env },
     })
     return { routes, created, uploads }
   }
@@ -272,6 +272,19 @@ describe('survey-api with a file answer', () => {
     expect(sent[0]?.status).toBe(400)
     expect(uploads).toEqual([])
     expect(created).toEqual([])
+  })
+
+  it.each([
+    ['a larger size lets a bigger file through', '20mb', 11 * 1024 * 1024, 201],
+    ['a smaller size refuses a file over it', '1mb', 1024 * 1024 + 1, 400],
+    ['a byte count is read as bytes', 2048, 2049, 400],
+    ['a value that is not a size falls back to 10 MB', 'not a size', 10 * 1024 * 1024 + 1, 400],
+  ])('takes the file size limit from MAX_PAYLOAD_SIZE: %s', async (_label, maxPayloadSize, bytes, status) => {
+    const { routes } = setup({ MAX_PAYLOAD_SIZE: maxPayloadSize })
+
+    const sent = await submit(routes, { attachment: [surveyFile('image/png', Buffer.alloc(bytes))] })
+
+    expect(sent[0]?.status).toBe(status)
   })
 
   it('leaves a file-shaped answer on a field that is not a file field untouched', async () => {
