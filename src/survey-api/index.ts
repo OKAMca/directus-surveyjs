@@ -1,10 +1,29 @@
 /* eslint-disable @typescript-eslint/naming-convention */
+import { Readable } from 'node:stream'
 import { defineEndpoint } from '@directus/extensions-sdk'
 import { isEmpty } from 'lodash'
 
-export default defineEndpoint((router, { services, getSchema, logger }) => {
+const MAX_FILE_BYTES = 10 * 1024 * 1024
+const ALLOWED_FILE_TYPE = /^(image|video)\//
+const DATA_URL = /^data:([^;,]+);base64,([A-Za-z0-9+/=]*)$/
 
-  const { ItemsService } = services
+type SurveyFile = { name: string, type: string, content: string }
+
+const isSurveyFile = (value: unknown): value is SurveyFile => {
+  const file = value as Partial<SurveyFile> | null
+  return typeof file?.name === 'string' && typeof file?.type === 'string' && typeof file?.content === 'string'
+}
+
+const isSurveyFileList = (value: unknown): value is SurveyFile[] =>
+  Array.isArray(value) && value.length > 0 && value.every(isSurveyFile)
+
+class FileFieldError extends Error {
+  status = 400
+}
+
+export default defineEndpoint((router, { services, getSchema, logger, env }) => {
+
+  const { ItemsService, FilesService } = services
 
   const settingsCollectionKey = "module_extension_survey_settings"
 
@@ -34,8 +53,44 @@ export default defineEndpoint((router, { services, getSchema, logger }) => {
     }
   }
 
+  // Created without accountability on purpose: the public role must never be allowed to create files itself.
+  const uploadSurveyFile = async (files: SurveyFile[], schema: any) => {
+    const [file] = files
+    if (!file || files.length > 1) {
+      throw new FileFieldError('Only one file can be attached per field.')
+    }
+
+    const match = DATA_URL.exec(file.content)
+    const type = match?.[1]
+    if (!match || !type || !ALLOWED_FILE_TYPE.test(type)) {
+      throw new FileFieldError('This file type is not allowed.')
+    }
+
+    const buffer = Buffer.from(match[2] ?? '', 'base64')
+    if (buffer.length > MAX_FILE_BYTES) {
+      throw new FileFieldError('This file is too large.')
+    }
+
+    const storage = String(env['STORAGE_LOCATIONS'] ?? 'local').split(',')[0]?.trim()
+    const filesService = new FilesService({ schema })
+    return filesService.uploadOne(Readable.from(buffer), { filename_download: file.name, type, storage })
+  }
+
+  // Replaces survey file answers on file fields with the id of the Directus file created from them.
+  const uploadFileFields = async (data: Record<string, unknown>, collectionName: string, schema: any) => {
+    const fields = Object.entries<any>(schema?.collections?.[collectionName]?.fields ?? {})
+    const fileFieldNames = fields
+      .filter(([name, field]) => field?.special?.includes('file') && isSurveyFileList(data[name]))
+      .map(([name]) => name)
+
+    const uploaded = await Promise.all(
+      fileFieldNames.map(async (name) => [name, await uploadSurveyFile(data[name] as SurveyFile[], schema)] as const),
+    )
+    return { ...data, ...Object.fromEntries(uploaded) }
+  }
+
   // Returns null after sending an error response; the caller must stop.
-  const getSettings = async (req: any, res: any): Promise<Record<string, any>[] | null> => {
+  const getSettings =async (req: any, res: any): Promise<Record<string, any>[] | null> => {
     try {
       const settingsService = new ItemsService(settingsCollectionKey, {
         schema: await getSchema(),
@@ -89,16 +144,25 @@ export default defineEndpoint((router, { services, getSchema, logger }) => {
         return sendError(res, 404, 'Body is empty')
       }
 
-      const createItemInCollection = async (collectionName: string, itemData: object) => {
+      const createItemInCollection = async (collectionName: string, itemData: Record<string, unknown>) => {
+        const schema = await getSchema()
+
+        let item
+        try {
+          item = await uploadFileFields(itemData, collectionName, schema)
+        } catch (error) {
+          return catchError(error, res, error instanceof FileFieldError ? error.message : 'The attached file could not be saved.')
+        }
+
         // If validation passes, save the data to your collection
         const responseService = new ItemsService(collectionName, {
-          schema: await getSchema(),
+          schema,
 					// @ts-ignore
           accountability: req.accountability,
         })
         let newItem
         try {
-          newItem = await responseService.createOne(itemData)
+          newItem = await responseService.createOne(item)
         } catch (error) {
           return catchError(error, res, `Your ${collectionName} or related collection CREATE permissions must be allowed.`)
         }

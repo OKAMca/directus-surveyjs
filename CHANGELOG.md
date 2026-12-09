@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- Form submissions with a file answer no longer fail with `"type" is required`.
+  The submission endpoint now creates a Directus file from the answer and stores
+  its id in the file field. The file is created without the submitter's
+  permissions, so the public role needs no create access on `directus_files`.
+  Only one image or video of at most 10 MB is accepted per file field.
+
 ## 1.1.2
 
 ### Fixed
