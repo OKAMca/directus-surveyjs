@@ -32,7 +32,11 @@ const createResponse = () => {
   return { res, sent }
 }
 
-const mountRoutes = (ItemsService: unknown, getSchema = async () => ({})) => {
+const mountRoutes = (
+  ItemsService: unknown,
+  getSchema: () => Promise<unknown> = async () => ({}),
+  context: { FilesService?: unknown, env?: Record<string, unknown> } = {},
+) => {
   const routes = new Map<string, Handler>()
   const router = {
     post: (path: string, handler: Handler) => routes.set(`POST ${path}`, handler),
@@ -40,7 +44,7 @@ const mountRoutes = (ItemsService: unknown, getSchema = async () => ({})) => {
   }
   const logger = { error: vi.fn(), warn: vi.fn(), info: vi.fn() }
   const register = endpoint as unknown as (router: unknown, context: unknown) => void
-  register(router, { services: { ItemsService }, getSchema, logger })
+  register(router, { services: { ItemsService, FilesService: context.FilesService }, getSchema, logger, env: context.env ?? {} })
   return { routes, logger }
 }
 
@@ -194,5 +198,103 @@ describe('survey-api when everything is allowed', () => {
 
     expect(created).toEqual([['submissions', { data: { name: 'x' } }]])
     expect(sent).toEqual([{ status: 201, body: { message: 'Survey submitted successfully', item: 7 } }])
+  })
+})
+
+describe('survey-api with a file answer', () => {
+  const schema = {
+    collections: {
+      submissions: {
+        fields: {
+          attachment: { field: 'attachment', special: ['file'] },
+          comment: { field: 'comment', special: [] },
+        },
+      },
+    },
+  }
+  const toDataUrl = (type: string, bytes: Buffer) => `data:${type};base64,${bytes.toString('base64')}`
+  const surveyFile = (type = 'image/png', bytes = Buffer.from('png')) => ({ name: 'photo.png', type, content: toDataUrl(type, bytes) })
+
+  const setup = (env: Record<string, unknown> = {}) => {
+    const created: unknown[] = []
+    const uploads: { options: unknown, data: unknown, bytes: Buffer }[] = []
+    class SubmissionItemsService {
+      async readByQuery() { return [] }
+      async readOne() { return { form_submission_collection: 'submissions' } }
+      async createOne(item: unknown) {
+        created.push(item)
+        return 7
+      }
+    }
+    class FakeFilesService {
+      constructor(private options: unknown) {}
+      async uploadOne(stream: AsyncIterable<Buffer>, data: unknown) {
+        const chunks: Buffer[] = []
+        for await (const chunk of stream) chunks.push(chunk)
+        uploads.push({ options: this.options, data, bytes: Buffer.concat(chunks) })
+        return 'file-id'
+      }
+    }
+    const { routes } = mountRoutes(SubmissionItemsService, async () => schema, {
+      FilesService: FakeFilesService,
+      env: { STORAGE_LOCATIONS: 's3,local', ...env },
+    })
+    return { routes, created, uploads }
+  }
+
+  const submit = (routes: Map<string, Handler>, body: Record<string, unknown>) =>
+    call(routes, 'POST /form-submission/:formConfigId', { params: { formConfigId: '1' }, body })
+
+  it('creates the file without accountability and stores its id in the file field', async () => {
+    const { routes, created, uploads } = setup()
+
+    const sent = await submit(routes, { comment: 'hi', attachment: [surveyFile()] })
+
+    expect(sent[0]?.status).toBe(201)
+    expect(created).toEqual([{ comment: 'hi', attachment: 'file-id' }])
+    expect(uploads).toHaveLength(1)
+    expect(uploads[0]?.options).toEqual({ schema })
+    expect(uploads[0]?.data).toEqual({ filename_download: 'photo.png', type: 'image/png', storage: 's3' })
+    expect(uploads[0]?.bytes.toString()).toBe('png')
+  })
+
+  it.each([
+    ['a type that is not an image or a video', [surveyFile('text/plain')]],
+    ['a file over the size limit', [surveyFile('image/png', Buffer.alloc(10 * 1024 * 1024 + 1))]],
+    ['more than one file', [surveyFile(), surveyFile()]],
+    ['content that is not a base64 data url', [{ name: 'a.png', type: 'image/png', content: 'not a data url' }]],
+  ])('rejects %s without creating a file or a submission', async (_label, attachment) => {
+    const { routes, created, uploads } = setup()
+
+    const sent = await submit(routes, { attachment })
+
+    expect(sent).toHaveLength(1)
+    expect(sent[0]?.status).toBe(400)
+    expect(uploads).toEqual([])
+    expect(created).toEqual([])
+  })
+
+  it.each([
+    ['a larger size lets a bigger file through', '20mb', 11 * 1024 * 1024, 201],
+    ['a smaller size refuses a file over it', '1mb', 1024 * 1024 + 1, 400],
+    ['a byte count is read as bytes', 2048, 2049, 400],
+    ['a value that is not a size falls back to 10 MB', 'not a size', 10 * 1024 * 1024 + 1, 400],
+  ])('takes the file size limit from MAX_PAYLOAD_SIZE: %s', async (_label, maxPayloadSize, bytes, status) => {
+    const { routes } = setup({ MAX_PAYLOAD_SIZE: maxPayloadSize })
+
+    const sent = await submit(routes, { attachment: [surveyFile('image/png', Buffer.alloc(bytes))] })
+
+    expect(sent[0]?.status).toBe(status)
+  })
+
+  it('leaves a file-shaped answer on a field that is not a file field untouched', async () => {
+    const { routes, created, uploads } = setup()
+    const comment = [surveyFile()]
+
+    const sent = await submit(routes, { comment })
+
+    expect(sent[0]?.status).toBe(201)
+    expect(uploads).toEqual([])
+    expect(created).toEqual([{ comment }])
   })
 })
