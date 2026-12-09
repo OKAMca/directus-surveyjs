@@ -206,8 +206,8 @@ describe('survey-api with a file answer', () => {
     collections: {
       submissions: {
         fields: {
-          piecejointe: { field: 'piecejointe', special: ['file'] },
-          commentaires: { field: 'commentaires', special: [] },
+          attachment: { field: 'attachment', special: ['file'] },
+          comment: { field: 'comment', special: [] },
         },
       },
     },
@@ -248,10 +248,10 @@ describe('survey-api with a file answer', () => {
   it('creates the file without accountability and stores its id in the file field', async () => {
     const { routes, created, uploads } = setup()
 
-    const sent = await submit(routes, { commentaires: 'hi', piecejointe: [surveyFile()] })
+    const sent = await submit(routes, { comment: 'hi', attachment: [surveyFile()] })
 
     expect(sent[0]?.status).toBe(201)
-    expect(created).toEqual([{ commentaires: 'hi', piecejointe: 'file-id' }])
+    expect(created).toEqual([{ comment: 'hi', attachment: 'file-id' }])
     expect(uploads).toHaveLength(1)
     expect(uploads[0]?.options).toEqual({ schema })
     expect(uploads[0]?.data).toEqual({ filename_download: 'photo.png', type: 'image/png', storage: 's3' })
@@ -263,10 +263,10 @@ describe('survey-api with a file answer', () => {
     ['a file over the size limit', [surveyFile('image/png', Buffer.alloc(10 * 1024 * 1024 + 1))]],
     ['more than one file', [surveyFile(), surveyFile()]],
     ['content that is not a base64 data url', [{ name: 'a.png', type: 'image/png', content: 'not a data url' }]],
-  ])('rejects %s without creating a file or a submission', async (_label, piecejointe) => {
+  ])('rejects %s without creating a file or a submission', async (_label, attachment) => {
     const { routes, created, uploads } = setup()
 
-    const sent = await submit(routes, { piecejointe })
+    const sent = await submit(routes, { attachment })
 
     expect(sent).toHaveLength(1)
     expect(sent[0]?.status).toBe(400)
@@ -276,12 +276,12 @@ describe('survey-api with a file answer', () => {
 
   it('leaves a file-shaped answer on a field that is not a file field untouched', async () => {
     const { routes, created, uploads } = setup()
-    const commentaires = [surveyFile()]
+    const comment = [surveyFile()]
 
-    const sent = await submit(routes, { commentaires })
+    const sent = await submit(routes, { comment })
 
     expect(sent[0]?.status).toBe(201)
     expect(uploads).toEqual([])
-    expect(created).toEqual([{ commentaires }])
+    expect(created).toEqual([{ comment }])
   })
 })
