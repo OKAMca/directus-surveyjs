@@ -152,7 +152,18 @@ A SurveyJS file question sends its answer as a list of `{ name, type, content }`
 - **Size**: the limit follows `MAX_PAYLOAD_SIZE`. The file travels as base64 inside the JSON body, so it can be about three quarters of that size.
 - **All or nothing**: every file field is checked before any file is stored, and the stored files are deleted when the submission can't be created.
 
-A submission with a file is refused with a `500` and the reason is logged when `sharp` can't be loaded from `@directus/api`. Submissions without a file are not affected.
+Anyone who can submit the form can upload a file, so the files go to a storage location of their own, named by `SURVEYJS_FILE_STORAGE`. It must be one of `STORAGE_LOCATIONS`. Keep that location private: a private bucket (ACL `private`), and a filter on `storage` in every `directus_files` read permission except the one for the staff who handle the submissions, such as `{"storage": {"_neq": "attachments"}}`.
+
+```env
+STORAGE_LOCATIONS=local,attachments
+STORAGE_ATTACHMENTS_DRIVER=s3
+STORAGE_ATTACHMENTS_BUCKET=my-private-bucket
+STORAGE_ATTACHMENTS_ACL=private
+# and the location's other STORAGE_ATTACHMENTS_* settings
+SURVEYJS_FILE_STORAGE=attachments
+```
+
+A submission with a file is refused with a `500` and the reason is logged when `SURVEYJS_FILE_STORAGE` is not set or not in `STORAGE_LOCATIONS`, or when `sharp` can't be loaded from `@directus/api`. The file never goes to the default location. Submissions without a file are not affected.
 
 ### Update Form Configuration
 

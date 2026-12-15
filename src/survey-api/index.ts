@@ -28,6 +28,11 @@ const isSurveyFile = (value: unknown): value is SurveyFile => {
 const isSurveyFileList = (value: unknown): value is SurveyFile[] =>
   Array.isArray(value) && value.length > 0 && value.every(isSurveyFile)
 
+// Splits a list setting the way Directus does: an array, or a comma-separated string.
+const toList = (value: unknown) => (Array.isArray(value) ? value : String(value ?? '').split(','))
+  .map((item) => String(item).trim())
+  .filter(Boolean)
+
 // The visitor's file is refused: the message is safe to send back.
 class FileFieldError extends Error {
   status = 400
@@ -68,6 +73,24 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
       logger.error(error, '[survey-api] Unexpected error')
       sendError(res, errorStatus(error), 'The request could not be completed.')
     }
+  }
+
+  // Survey files go to their own storage location so that permissions can keep them private. Never falls back to the
+  // default location: without a valid SURVEYJS_FILE_STORAGE, file answers are refused.
+  const fileStorage = () => {
+    const storage = String(env['SURVEYJS_FILE_STORAGE'] ?? '').trim()
+    const locations = toList(env['STORAGE_LOCATIONS'] ?? 'local')
+    if (!storage) {
+      throw new FileUploadUnavailableError(
+        `SURVEYJS_FILE_STORAGE is not set. Set it to one of STORAGE_LOCATIONS (${locations.join(', ')}) to accept file answers.`,
+      )
+    }
+    if (!locations.includes(storage)) {
+      throw new FileUploadUnavailableError(
+        `SURVEYJS_FILE_STORAGE "${storage}" is not one of STORAGE_LOCATIONS (${locations.join(', ')}).`,
+      )
+    }
+    return storage
   }
 
   const sharpModule = (): Sharp => {
@@ -129,12 +152,12 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
       throw new FileFieldError('This file type is not allowed.')
     }
 
+    const storage = fileStorage()
     const sharp = sharpModule()
     const images = await Promise.all(
       fileFields.map(async ([name]) => [name, await readSurveyImage(sharp, data[name] as SurveyFile[])] as const),
     )
 
-    const storage = String(env['STORAGE_LOCATIONS'] ?? 'local').split(',')[0]?.trim()
     const filesService = new FilesService({ schema })
     const fileIds: Record<string, string | number> = {}
     try {

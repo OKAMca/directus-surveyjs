@@ -236,7 +236,7 @@ describe('survey-api with a file answer', () => {
   const toDataUrl = (type: string, bytes: Buffer) => `data:${type};base64,${bytes.toString('base64')}`
   const surveyFile = (type = 'image/png', bytes: Buffer = png) => ({ name: 'IMG_0001.png', type, content: toDataUrl(type, bytes) })
   const html = Buffer.from('<html><script>alert(1)</script></html>')
-  const STORAGE = { STORAGE_LOCATIONS: 's3,local' }
+  const STORAGE = { STORAGE_LOCATIONS: 's3,attachments', SURVEYJS_FILE_STORAGE: 'attachments' }
 
   const setup = (env: Record<string, unknown> = STORAGE, createOne?: () => Promise<unknown>) => {
     const created: unknown[] = []
@@ -271,7 +271,7 @@ describe('survey-api with a file answer', () => {
   const submit = (routes: Map<string, Handler>, body: Record<string, unknown>) =>
     call(routes, 'POST /form-submission/:formConfigId', { params: { formConfigId: '1' }, body })
 
-  it('stores the re-encoded image without accountability, under a generated name, and links it', async () => {
+  it('stores the re-encoded image without accountability, under a generated name, in SURVEYJS_FILE_STORAGE', async () => {
     const { routes, created, uploads } = setup()
 
     const sent = await submit(routes, { comment: 'hi', attachment: [surveyFile()] })
@@ -280,7 +280,7 @@ describe('survey-api with a file answer', () => {
     expect(created).toEqual([{ comment: 'hi', attachment: 'file-1' }])
     expect(uploads).toHaveLength(1)
     expect(uploads[0]?.options).toEqual({ schema })
-    expect(uploads[0]?.data).toEqual({ filename_download: 'attachment.png', type: 'image/png', storage: 's3' })
+    expect(uploads[0]?.data).toEqual({ filename_download: 'attachment.png', type: 'image/png', storage: 'attachments' })
     const stored = uploads[0]!.bytes
     expect(stored.equals(png)).toBe(false)
     const metadata = await sharp(stored).metadata()
@@ -295,7 +295,7 @@ describe('survey-api with a file answer', () => {
     const sent = await submit(routes, { attachment: [surveyFile('image/jpg', jpeg)] })
 
     expect(sent[0]?.status).toBe(201)
-    expect(uploads[0]?.data).toEqual({ filename_download: 'attachment.jpg', type: 'image/jpeg', storage: 's3' })
+    expect(uploads[0]?.data).toEqual({ filename_download: 'attachment.jpg', type: 'image/jpeg', storage: 'attachments' })
   })
 
   it.each([
@@ -383,8 +383,8 @@ describe('survey-api with a file answer', () => {
 
     expect(sent[0]?.status).toBe(201)
     expect(uploads.map((upload) => upload.data)).toEqual([
-      { filename_download: 'attachment.png', type: 'image/png', storage: 's3' },
-      { filename_download: 'screenshot.jpg', type: 'image/jpeg', storage: 's3' },
+      { filename_download: 'attachment.png', type: 'image/png', storage: 'attachments' },
+      { filename_download: 'screenshot.jpg', type: 'image/jpeg', storage: 'attachments' },
     ])
     expect(created).toEqual([{ attachment: 'file-1', screenshot: 'file-2' }])
   })
@@ -429,6 +429,41 @@ describe('survey-api with a file answer', () => {
 
   describe('when the instance cannot store survey files', () => {
     const FIXED = { details: 'The attached file could not be saved.' }
+
+    it.each([
+      ['SURVEYJS_FILE_STORAGE is not set', { STORAGE_LOCATIONS: 'local,attachments' }, /SURVEYJS_FILE_STORAGE is not set/],
+      ['SURVEYJS_FILE_STORAGE is empty', { STORAGE_LOCATIONS: 'local,attachments', SURVEYJS_FILE_STORAGE: '' }, /SURVEYJS_FILE_STORAGE is not set/],
+      ['SURVEYJS_FILE_STORAGE is blank', { STORAGE_LOCATIONS: 'local,attachments', SURVEYJS_FILE_STORAGE: '  ' }, /SURVEYJS_FILE_STORAGE is not set/],
+      ['SURVEYJS_FILE_STORAGE is not in STORAGE_LOCATIONS', { STORAGE_LOCATIONS: 'local', SURVEYJS_FILE_STORAGE: 'attachments' }, /"attachments" is not one of STORAGE_LOCATIONS \(local\)/],
+      ['STORAGE_LOCATIONS is not set and SURVEYJS_FILE_STORAGE is not local', { SURVEYJS_FILE_STORAGE: 'attachments' }, /is not one of STORAGE_LOCATIONS \(local\)/],
+    ])('refuses the file and logs why when %s, never using the default storage', async (_label, env, reason) => {
+      const { routes, logger, created, uploads } = setup(env)
+
+      const sent = await submit(routes, { comment: 'hi', attachment: [surveyFile()] })
+
+      expect(sent).toEqual([{ status: 500, body: FIXED }])
+      expect(uploads).toEqual([])
+      expect(created).toEqual([])
+      expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(reason) }), expect.any(String))
+    })
+
+    it('accepts a location given as an array and with spaces', async () => {
+      const { routes, uploads } = setup({ STORAGE_LOCATIONS: ['local', ' attachments '], SURVEYJS_FILE_STORAGE: ' attachments ' })
+
+      const sent = await submit(routes, { attachment: [surveyFile()] })
+
+      expect(sent[0]?.status).toBe(201)
+      expect(uploads[0]?.data).toEqual(expect.objectContaining({ storage: 'attachments' }))
+    })
+
+    it('still accepts a submission without a file', async () => {
+      const { routes, created } = setup({ STORAGE_LOCATIONS: 'local' })
+
+      const sent = await submit(routes, { comment: 'hi', attachment: null })
+
+      expect(sent[0]?.status).toBe(201)
+      expect(created).toEqual([{ comment: 'hi', attachment: null }])
+    })
 
     it('refuses the file and logs why when sharp cannot be loaded', async () => {
       const failure = new Error('sharp could not be loaded through @directus/api from /directus: Cannot find module \'sharp\'')
