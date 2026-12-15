@@ -2,12 +2,11 @@
 import { Readable } from 'node:stream'
 import { defineEndpoint } from '@directus/extensions-sdk'
 import { isEmpty } from 'lodash'
-import { type CleanImage, sanitizeImage } from './image'
+import { type CleanImage, imageType, reencodeImage } from './image'
+import { type Sharp, loadSharp } from './sharp'
 
 const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024
 const BYTE_UNITS: Record<string, number> = { b: 1, kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3 }
-// Browsers report image/jpg for some JPEG files.
-const TYPE_ALIASES: Record<string, string> = { 'image/jpg': 'image/jpeg' }
 const DATA_URL = /^data:([^;,]+);base64,([A-Za-z0-9+/=]*)$/
 
 // Reads sizes the way Directus reads MAX_PAYLOAD_SIZE: a byte count or a number with a unit, like 10mb.
@@ -29,8 +28,14 @@ const isSurveyFile = (value: unknown): value is SurveyFile => {
 const isSurveyFileList = (value: unknown): value is SurveyFile[] =>
   Array.isArray(value) && value.length > 0 && value.every(isSurveyFile)
 
+// The visitor's file is refused: the message is safe to send back.
 class FileFieldError extends Error {
   status = 400
+}
+
+// The instance can't store survey files: a setup problem, not the visitor's. The message is for the logs only.
+class FileUploadUnavailableError extends Error {
+  status = 500
 }
 
 export default defineEndpoint((router, { services, getSchema, logger, env }) => {
@@ -65,16 +70,25 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
     }
   }
 
-  // Reads one survey file answer and returns a clean copy of the image, or throws a FileFieldError.
-  // Only JPEG, PNG and WebP are accepted, and the declared type must match the bytes.
-  const readSurveyImage = (files: SurveyFile[]): CleanImage => {
+  const sharpModule = (): Sharp => {
+    try {
+      return loadSharp()
+    } catch (error) {
+      throw new FileUploadUnavailableError(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  // Reads one survey file answer and returns a new image made from its pixels, or throws a FileFieldError.
+  // Only JPEG and PNG are accepted, and the data url type, the SurveyJS type and the decoded format must all match.
+  const readSurveyImage = async (sharp: Sharp, files: SurveyFile[]): Promise<CleanImage> => {
     const [file] = files
     if (!file || files.length > 1) {
       throw new FileFieldError('Only one file can be attached per field.')
     }
 
     const match = DATA_URL.exec(file.content)
-    if (!match) {
+    const type = match && imageType(match[1]!)
+    if (!match || !type || imageType(file.type) !== type) {
       throw new FileFieldError('This file type is not allowed.')
     }
 
@@ -83,12 +97,12 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
       throw new FileFieldError('This file is too large.')
     }
 
-    const declaredType = match[1]!.toLowerCase()
-    const image = sanitizeImage(buffer)
-    if (!image || image.type !== (TYPE_ALIASES[declaredType] ?? declaredType)) {
+    try {
+      return await reencodeImage(sharp, buffer, type)
+    } catch (error) {
+      logger.warn(error, '[survey-api] A survey file could not be read as an image')
       throw new FileFieldError('This file type is not allowed.')
     }
-    return image
   }
 
   // Created without accountability on purpose: the public role must never be allowed to create or delete files itself.
@@ -107,10 +121,18 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
   // Returns the item to create and the ids of the stored files.
   const uploadFileFields = async (data: Record<string, unknown>, collectionName: string, schema: any) => {
     const fields = Object.entries<any>(schema?.collections?.[collectionName]?.fields ?? {})
-    const images = fields
-      .filter(([name, field]) => field?.special?.includes('file') && isSurveyFileList(data[name]))
-      .map(([name]) => [name, readSurveyImage(data[name] as SurveyFile[])] as const)
-    if (images.length === 0) return { item: data, fileIds: [] }
+    const fileFields = fields.filter(([name, field]) => field?.special?.includes('file') && data[name] != null)
+    if (fileFields.length === 0) return { item: data, fileIds: [] }
+
+    // A file field takes a survey file answer only, never an existing file id or a nested file object.
+    if (fileFields.some(([name]) => !isSurveyFileList(data[name]))) {
+      throw new FileFieldError('This file type is not allowed.')
+    }
+
+    const sharp = sharpModule()
+    const images = await Promise.all(
+      fileFields.map(async ([name]) => [name, await readSurveyImage(sharp, data[name] as SurveyFile[])] as const),
+    )
 
     const storage = String(env['STORAGE_LOCATIONS'] ?? 'local').split(',')[0]?.trim()
     const filesService = new FilesService({ schema })
@@ -193,7 +215,9 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
         try {
           ({ item, fileIds } = await uploadFileFields(itemData, collectionName, schema))
         } catch (error) {
-          return catchError(error, res, error instanceof FileFieldError ? error.message : 'The attached file could not be saved.')
+          if (error instanceof FileFieldError) return catchError(error, res, error.message)
+          logger.error(error, '[survey-api] The attached file could not be saved')
+          return sendError(res, errorStatus(error), 'The attached file could not be saved.')
         }
 
         // If validation passes, save the data to your collection

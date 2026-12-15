@@ -142,6 +142,18 @@ Example: `https://directus-domain-example/survey-api/form-config-create`
   - **Body**: The data from the form.
   - **Headers**: `{'Content-Type': 'application/json'}`
 
+#### File answers
+
+A SurveyJS file question sends its answer as a list of `{ name, type, content }` objects, with the file as a base64 data url. When the answer goes to a file field of the submission collection (a many-to-one to `directus_files`), the endpoint stores the file and puts its id in the field. The file is stored without the caller's permissions, so the role that submits the form needs no access to `directus_files`.
+
+- **Images only**: JPEG and PNG. The data url type and the SurveyJS `type` must both match the decoded image. Anything else gets a `400`: WebP, SVG, HTML, video, an existing file id or a nested file object.
+- **Re-encoded**: the image is decoded and encoded again with the `sharp` that Directus depends on, turned upright. Metadata (EXIF, GPS, ICC profile, comments), embedded thumbnails and extra bytes are not kept. Images over 40 megapixels are refused.
+- **One file per field**, named after the field (`attachment.jpg`). The visitor's file name is not kept.
+- **Size**: the limit follows `MAX_PAYLOAD_SIZE`. The file travels as base64 inside the JSON body, so it can be about three quarters of that size.
+- **All or nothing**: every file field is checked before any file is stored, and the stored files are deleted when the submission can't be created.
+
+A submission with a file is refused with a `500` and the reason is logged when `sharp` can't be loaded from `@directus/api`. Submissions without a file are not affected.
+
 ### Update Form Configuration
 
 - **Endpoint**: `PATCH /form-config-update/:formConfigId`

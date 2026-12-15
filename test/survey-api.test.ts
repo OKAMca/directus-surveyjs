@@ -1,7 +1,25 @@
+import sharp from 'sharp'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import endpoint from '../src/survey-api/index'
-import { sanitizeImage } from '../src/survey-api/image'
+import { loadSharp } from '../src/survey-api/sharp'
+import {
+  countJpegStarts,
+  jpegWithIccProfile,
+  jpegWithJfxxThumbnail,
+  jpegWithOrientation6,
+  png100Megapixels,
+  pngWithBytesAfterZlibStream,
+  pngWithoutPixelData,
+  svgWithScript,
+  webpImage,
+} from './fixtures/crafted'
 import { jpeg, png } from './fixtures/images'
+
+// The endpoint gets the sharp installed as a devDependency, the same version as in Directus 11.17.4.
+vi.mock('../src/survey-api/sharp', async () => {
+  const { default: realSharp } = await import('sharp')
+  return { loadSharp: vi.fn(() => realSharp) }
+})
 
 type Handler = (req: any, res: any) => unknown
 
@@ -218,8 +236,9 @@ describe('survey-api with a file answer', () => {
   const toDataUrl = (type: string, bytes: Buffer) => `data:${type};base64,${bytes.toString('base64')}`
   const surveyFile = (type = 'image/png', bytes: Buffer = png) => ({ name: 'IMG_0001.png', type, content: toDataUrl(type, bytes) })
   const html = Buffer.from('<html><script>alert(1)</script></html>')
+  const STORAGE = { STORAGE_LOCATIONS: 's3,local' }
 
-  const setup = (env: Record<string, unknown> = {}, createOne?: () => Promise<unknown>) => {
+  const setup = (env: Record<string, unknown> = STORAGE, createOne?: () => Promise<unknown>) => {
     const created: unknown[] = []
     const uploads: { options: unknown, data: unknown, bytes: Buffer }[] = []
     const deleted: unknown[] = []
@@ -245,17 +264,14 @@ describe('survey-api with a file answer', () => {
         return id
       }
     }
-    const { routes } = mountRoutes(SubmissionItemsService, async () => schema, {
-      FilesService: FakeFilesService,
-      env: { STORAGE_LOCATIONS: 's3,local', ...env },
-    })
-    return { routes, created, uploads, deleted }
+    const { routes, logger } = mountRoutes(SubmissionItemsService, async () => schema, { FilesService: FakeFilesService, env })
+    return { routes, logger, created, uploads, deleted }
   }
 
   const submit = (routes: Map<string, Handler>, body: Record<string, unknown>) =>
     call(routes, 'POST /form-submission/:formConfigId', { params: { formConfigId: '1' }, body })
 
-  it('stores the cleaned image without accountability, under a generated name, and links it', async () => {
+  it('stores the re-encoded image without accountability, under a generated name, and links it', async () => {
     const { routes, created, uploads } = setup()
 
     const sent = await submit(routes, { comment: 'hi', attachment: [surveyFile()] })
@@ -265,15 +281,65 @@ describe('survey-api with a file answer', () => {
     expect(uploads).toHaveLength(1)
     expect(uploads[0]?.options).toEqual({ schema })
     expect(uploads[0]?.data).toEqual({ filename_download: 'attachment.png', type: 'image/png', storage: 's3' })
-    expect(uploads[0]?.bytes).toEqual(sanitizeImage(png)?.bytes)
+    const stored = uploads[0]!.bytes
+    expect(stored.equals(png)).toBe(false)
+    const metadata = await sharp(stored).metadata()
+    expect(metadata.format).toBe('png')
+    expect(metadata.exif).toBeUndefined()
+    expect(stored.includes('secret-location')).toBe(false)
+  })
+
+  it('accepts a JPEG declared as image/jpg', async () => {
+    const { routes, uploads } = setup()
+
+    const sent = await submit(routes, { attachment: [surveyFile('image/jpg', jpeg)] })
+
+    expect(sent[0]?.status).toBe(201)
+    expect(uploads[0]?.data).toEqual({ filename_download: 'attachment.jpg', type: 'image/jpeg', storage: 's3' })
+  })
+
+  it.each([
+    ['turns a JPEG with EXIF orientation 6 upright', 'image/jpeg', jpegWithOrientation6, async (stored: Buffer) => {
+      const metadata = await sharp(stored).metadata()
+      expect([metadata.width, metadata.height, metadata.orientation]).toEqual([20, 40, undefined])
+    }],
+    ['drops an ICC profile', 'image/jpeg', jpegWithIccProfile, async (stored: Buffer) => {
+      expect((await sharp(stored).metadata()).icc).toBeUndefined()
+    }],
+    ['keeps only the main image of a JPEG with a JFXX thumbnail', 'image/jpeg', jpegWithJfxxThumbnail, async (stored: Buffer) => {
+      expect(countJpegStarts(stored)).toBe(1)
+    }],
+    ['drops bytes hidden after the zlib stream in IDAT', 'image/png', async () => pngWithBytesAfterZlibStream('HIDDEN-PAYLOAD'), async (stored: Buffer) => {
+      expect(stored.includes('HIDDEN-PAYLOAD')).toBe(false)
+    }],
+  ] as const)('%s', async (_label, type, makeInput, checkStored) => {
+    const { routes, uploads } = setup()
+
+    const sent = await submit(routes, { attachment: [surveyFile(type, await makeInput())] })
+
+    expect(sent[0]?.status).toBe(201)
+    expect(uploads).toHaveLength(1)
+    await checkStored(uploads[0]!.bytes)
   })
 
   it.each([
     ['a type that is not an image', [surveyFile('text/plain', Buffer.from('hello'))]],
     ['a video', [surveyFile('video/mp4', Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypmp42'), Buffer.alloc(64)]))]],
-    ['an SVG', [surveyFile('image/svg+xml', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'))]],
+    ['an SVG', [surveyFile('image/svg+xml', svgWithScript)]],
+    ['an SVG declared as a PNG', [surveyFile('image/png', svgWithScript)]],
     ['HTML declared as a PNG', [surveyFile('image/png', html)]],
+    ['HTML declared as a JPEG', [surveyFile('image/jpeg', html)]],
     ['a PNG declared as a JPEG', [surveyFile('image/jpeg', png)]],
+    ['a PNG with no pixel data', [surveyFile('image/png', pngWithoutPixelData)]],
+    ['a 100 megapixel PNG', [surveyFile('image/png', png100Megapixels())]],
+    ['a PNG data url with the SurveyJS type image/jpeg', [{ ...surveyFile('image/png', png), type: 'image/jpeg' }]],
+    ['a JPEG data url with the SurveyJS type image/png', [{ ...surveyFile('image/jpeg', jpeg), type: 'image/png' }]],
+    ['an existing file id', 'b3a2c1d0-0000-4000-8000-000000000000'],
+    ['a numeric file id', 12],
+    ['a nested file object', { id: 'b3a2c1d0-0000-4000-8000-000000000000' }],
+    ['a nested file object to create', { storage: 'local', filename_disk: '../attachments/x.jpg', type: 'image/jpeg' }],
+    ['a list that is not a survey file answer', [{ id: 'b3a2c1d0-0000-4000-8000-000000000000' }]],
+    ['an empty list', []],
     ['a file over the size limit', [surveyFile('image/png', Buffer.concat([png, Buffer.alloc(10 * 1024 * 1024)]))]],
     ['more than one file', [surveyFile(), surveyFile()]],
     ['content that is not a base64 data url', [{ name: 'a.png', type: 'image/png', content: 'not a data url' }]],
@@ -284,6 +350,18 @@ describe('survey-api with a file answer', () => {
 
     expect(sent).toHaveLength(1)
     expect(sent[0]?.status).toBe(400)
+    expect(uploads).toEqual([])
+    expect(created).toEqual([])
+  })
+
+  it('rejects a WebP without creating a file or a submission', async () => {
+    const { routes, created, uploads } = setup()
+    const webp = await webpImage()
+
+    for (const attachment of [[surveyFile('image/webp', webp)], [surveyFile('image/png', webp)]]) {
+      const sent = await submit(routes, { attachment })
+      expect(sent).toEqual([{ status: 400, body: { details: 'This file type is not allowed.' } }])
+    }
     expect(uploads).toEqual([])
     expect(created).toEqual([])
   })
@@ -313,7 +391,7 @@ describe('survey-api with a file answer', () => {
 
   it('deletes the stored files when the submission cannot be created', async () => {
     const error = Object.assign(new Error('invalid payload'), { status: 400 })
-    const { routes, uploads, deleted } = setup({}, async () => { throw error })
+    const { routes, uploads, deleted } = setup(STORAGE, async () => { throw error })
 
     const sent = await submit(routes, { attachment: [surveyFile()], screenshot: [surveyFile('image/jpeg', jpeg)] })
 
@@ -329,7 +407,7 @@ describe('survey-api with a file answer', () => {
     ['a byte count is read as bytes', 2048, 2049, 400],
     ['a value that is not a size falls back to 10 MB', 'not a size', 10 * 1024 * 1024 + 1, 400],
   ])('takes the file size limit from MAX_PAYLOAD_SIZE: %s', async (_label, maxPayloadSize, bytes, status) => {
-    const { routes } = setup({ MAX_PAYLOAD_SIZE: maxPayloadSize })
+    const { routes } = setup({ ...STORAGE, MAX_PAYLOAD_SIZE: maxPayloadSize })
     // A valid PNG followed by padding, which the cleaning drops.
     const padded = Buffer.concat([png, Buffer.alloc(bytes - png.length)])
 
@@ -347,5 +425,22 @@ describe('survey-api with a file answer', () => {
     expect(sent[0]?.status).toBe(201)
     expect(uploads).toEqual([])
     expect(created).toEqual([{ comment }])
+  })
+
+  describe('when the instance cannot store survey files', () => {
+    const FIXED = { details: 'The attached file could not be saved.' }
+
+    it('refuses the file and logs why when sharp cannot be loaded', async () => {
+      const failure = new Error('sharp could not be loaded through @directus/api from /directus: Cannot find module \'sharp\'')
+      vi.mocked(loadSharp).mockImplementationOnce(() => { throw failure })
+      const { routes, logger, created, uploads } = setup()
+
+      const sent = await submit(routes, { attachment: [surveyFile()] })
+
+      expect(sent).toEqual([{ status: 500, body: FIXED }])
+      expect(uploads).toEqual([])
+      expect(created).toEqual([])
+      expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({ message: failure.message }), expect.any(String))
+    })
   })
 })
