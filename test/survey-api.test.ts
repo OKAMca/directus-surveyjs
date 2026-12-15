@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import endpoint from '../src/survey-api/index'
+import { sanitizeImage } from '../src/survey-api/image'
+import { jpeg, png } from './fixtures/images'
 
 type Handler = (req: any, res: any) => unknown
 
@@ -207,21 +209,25 @@ describe('survey-api with a file answer', () => {
       submissions: {
         fields: {
           attachment: { field: 'attachment', special: ['file'] },
+          screenshot: { field: 'screenshot', special: ['file'] },
           comment: { field: 'comment', special: [] },
         },
       },
     },
   }
   const toDataUrl = (type: string, bytes: Buffer) => `data:${type};base64,${bytes.toString('base64')}`
-  const surveyFile = (type = 'image/png', bytes = Buffer.from('png')) => ({ name: 'photo.png', type, content: toDataUrl(type, bytes) })
+  const surveyFile = (type = 'image/png', bytes: Buffer = png) => ({ name: 'IMG_0001.png', type, content: toDataUrl(type, bytes) })
+  const html = Buffer.from('<html><script>alert(1)</script></html>')
 
-  const setup = (env: Record<string, unknown> = {}) => {
+  const setup = (env: Record<string, unknown> = {}, createOne?: () => Promise<unknown>) => {
     const created: unknown[] = []
     const uploads: { options: unknown, data: unknown, bytes: Buffer }[] = []
+    const deleted: unknown[] = []
     class SubmissionItemsService {
       async readByQuery() { return [] }
       async readOne() { return { form_submission_collection: 'submissions' } }
       async createOne(item: unknown) {
+        if (createOne) return createOne()
         created.push(item)
         return 7
       }
@@ -232,35 +238,43 @@ describe('survey-api with a file answer', () => {
         const chunks: Buffer[] = []
         for await (const chunk of stream) chunks.push(chunk)
         uploads.push({ options: this.options, data, bytes: Buffer.concat(chunks) })
-        return 'file-id'
+        return `file-${uploads.length}`
+      }
+      async deleteOne(id: unknown) {
+        deleted.push([this.options, id])
+        return id
       }
     }
     const { routes } = mountRoutes(SubmissionItemsService, async () => schema, {
       FilesService: FakeFilesService,
       env: { STORAGE_LOCATIONS: 's3,local', ...env },
     })
-    return { routes, created, uploads }
+    return { routes, created, uploads, deleted }
   }
 
   const submit = (routes: Map<string, Handler>, body: Record<string, unknown>) =>
     call(routes, 'POST /form-submission/:formConfigId', { params: { formConfigId: '1' }, body })
 
-  it('creates the file without accountability and stores its id in the file field', async () => {
+  it('stores the cleaned image without accountability, under a generated name, and links it', async () => {
     const { routes, created, uploads } = setup()
 
     const sent = await submit(routes, { comment: 'hi', attachment: [surveyFile()] })
 
     expect(sent[0]?.status).toBe(201)
-    expect(created).toEqual([{ comment: 'hi', attachment: 'file-id' }])
+    expect(created).toEqual([{ comment: 'hi', attachment: 'file-1' }])
     expect(uploads).toHaveLength(1)
     expect(uploads[0]?.options).toEqual({ schema })
-    expect(uploads[0]?.data).toEqual({ filename_download: 'photo.png', type: 'image/png', storage: 's3' })
-    expect(uploads[0]?.bytes.toString()).toBe('png')
+    expect(uploads[0]?.data).toEqual({ filename_download: 'attachment.png', type: 'image/png', storage: 's3' })
+    expect(uploads[0]?.bytes).toEqual(sanitizeImage(png)?.bytes)
   })
 
   it.each([
-    ['a type that is not an image or a video', [surveyFile('text/plain')]],
-    ['a file over the size limit', [surveyFile('image/png', Buffer.alloc(10 * 1024 * 1024 + 1))]],
+    ['a type that is not an image', [surveyFile('text/plain', Buffer.from('hello'))]],
+    ['a video', [surveyFile('video/mp4', Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypmp42'), Buffer.alloc(64)]))]],
+    ['an SVG', [surveyFile('image/svg+xml', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'))]],
+    ['HTML declared as a PNG', [surveyFile('image/png', html)]],
+    ['a PNG declared as a JPEG', [surveyFile('image/jpeg', png)]],
+    ['a file over the size limit', [surveyFile('image/png', Buffer.concat([png, Buffer.alloc(10 * 1024 * 1024)]))]],
     ['more than one file', [surveyFile(), surveyFile()]],
     ['content that is not a base64 data url', [{ name: 'a.png', type: 'image/png', content: 'not a data url' }]],
   ])('rejects %s without creating a file or a submission', async (_label, attachment) => {
@@ -274,6 +288,41 @@ describe('survey-api with a file answer', () => {
     expect(created).toEqual([])
   })
 
+  it('checks every file field before it stores any file', async () => {
+    const { routes, created, uploads } = setup()
+
+    const sent = await submit(routes, { attachment: [surveyFile()], screenshot: [surveyFile('image/png', html)] })
+
+    expect(sent[0]?.status).toBe(400)
+    expect(uploads).toEqual([])
+    expect(created).toEqual([])
+  })
+
+  it('stores one file per file field', async () => {
+    const { routes, created, uploads } = setup()
+
+    const sent = await submit(routes, { attachment: [surveyFile()], screenshot: [surveyFile('image/jpeg', jpeg)] })
+
+    expect(sent[0]?.status).toBe(201)
+    expect(uploads.map((upload) => upload.data)).toEqual([
+      { filename_download: 'attachment.png', type: 'image/png', storage: 's3' },
+      { filename_download: 'screenshot.jpg', type: 'image/jpeg', storage: 's3' },
+    ])
+    expect(created).toEqual([{ attachment: 'file-1', screenshot: 'file-2' }])
+  })
+
+  it('deletes the stored files when the submission cannot be created', async () => {
+    const error = Object.assign(new Error('invalid payload'), { status: 400 })
+    const { routes, uploads, deleted } = setup({}, async () => { throw error })
+
+    const sent = await submit(routes, { attachment: [surveyFile()], screenshot: [surveyFile('image/jpeg', jpeg)] })
+
+    expect(sent).toHaveLength(1)
+    expect(sent[0]?.status).toBe(400)
+    expect(uploads).toHaveLength(2)
+    expect(deleted).toEqual([[{ schema }, 'file-1'], [{ schema }, 'file-2']])
+  })
+
   it.each([
     ['a larger size lets a bigger file through', '20mb', 11 * 1024 * 1024, 201],
     ['a smaller size refuses a file over it', '1mb', 1024 * 1024 + 1, 400],
@@ -281,8 +330,10 @@ describe('survey-api with a file answer', () => {
     ['a value that is not a size falls back to 10 MB', 'not a size', 10 * 1024 * 1024 + 1, 400],
   ])('takes the file size limit from MAX_PAYLOAD_SIZE: %s', async (_label, maxPayloadSize, bytes, status) => {
     const { routes } = setup({ MAX_PAYLOAD_SIZE: maxPayloadSize })
+    // A valid PNG followed by padding, which the cleaning drops.
+    const padded = Buffer.concat([png, Buffer.alloc(bytes - png.length)])
 
-    const sent = await submit(routes, { attachment: [surveyFile('image/png', Buffer.alloc(bytes))] })
+    const sent = await submit(routes, { attachment: [surveyFile('image/png', padded)] })
 
     expect(sent[0]?.status).toBe(status)
   })

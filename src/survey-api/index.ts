@@ -2,10 +2,12 @@
 import { Readable } from 'node:stream'
 import { defineEndpoint } from '@directus/extensions-sdk'
 import { isEmpty } from 'lodash'
+import { type CleanImage, sanitizeImage } from './image'
 
 const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024
 const BYTE_UNITS: Record<string, number> = { b: 1, kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3 }
-const ALLOWED_FILE_TYPE = /^(image|video)\//
+// Browsers report image/jpg for some JPEG files.
+const TYPE_ALIASES: Record<string, string> = { 'image/jpg': 'image/jpeg' }
 const DATA_URL = /^data:([^;,]+);base64,([A-Za-z0-9+/=]*)$/
 
 // Reads sizes the way Directus reads MAX_PAYLOAD_SIZE: a byte count or a number with a unit, like 10mb.
@@ -63,16 +65,16 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
     }
   }
 
-  // Created without accountability on purpose: the public role must never be allowed to create files itself.
-  const uploadSurveyFile = async (files: SurveyFile[], schema: any) => {
+  // Reads one survey file answer and returns a clean copy of the image, or throws a FileFieldError.
+  // Only JPEG, PNG and WebP are accepted, and the declared type must match the bytes.
+  const readSurveyImage = (files: SurveyFile[]): CleanImage => {
     const [file] = files
     if (!file || files.length > 1) {
       throw new FileFieldError('Only one file can be attached per field.')
     }
 
     const match = DATA_URL.exec(file.content)
-    const type = match?.[1]
-    if (!match || !type || !ALLOWED_FILE_TYPE.test(type)) {
+    if (!match) {
       throw new FileFieldError('This file type is not allowed.')
     }
 
@@ -81,22 +83,51 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
       throw new FileFieldError('This file is too large.')
     }
 
-    const storage = String(env['STORAGE_LOCATIONS'] ?? 'local').split(',')[0]?.trim()
-    const filesService = new FilesService({ schema })
-    return filesService.uploadOne(Readable.from(buffer), { filename_download: file.name, type, storage })
+    const declaredType = match[1]!.toLowerCase()
+    const image = sanitizeImage(buffer)
+    if (!image || image.type !== (TYPE_ALIASES[declaredType] ?? declaredType)) {
+      throw new FileFieldError('This file type is not allowed.')
+    }
+    return image
   }
 
-  // Replaces survey file answers on file fields with the id of the Directus file created from them.
+  // Created without accountability on purpose: the public role must never be allowed to create or delete files itself.
+  const deleteFiles = async (ids: (string | number)[], schema: any) => {
+    const filesService = new FilesService({ schema })
+    for (const id of ids) {
+      try {
+        await filesService.deleteOne(id)
+      } catch (error) {
+        logger.error(error, `[survey-api] Could not delete the file ${String(id)} of a failed submission`)
+      }
+    }
+  }
+
+  // Checks every file answer on a file field first, then stores each image and puts its id in the field.
+  // Returns the item to create and the ids of the stored files.
   const uploadFileFields = async (data: Record<string, unknown>, collectionName: string, schema: any) => {
     const fields = Object.entries<any>(schema?.collections?.[collectionName]?.fields ?? {})
-    const fileFieldNames = fields
+    const images = fields
       .filter(([name, field]) => field?.special?.includes('file') && isSurveyFileList(data[name]))
-      .map(([name]) => name)
+      .map(([name]) => [name, readSurveyImage(data[name] as SurveyFile[])] as const)
+    if (images.length === 0) return { item: data, fileIds: [] }
 
-    const uploaded = await Promise.all(
-      fileFieldNames.map(async (name) => [name, await uploadSurveyFile(data[name] as SurveyFile[], schema)] as const),
-    )
-    return { ...data, ...Object.fromEntries(uploaded) }
+    const storage = String(env['STORAGE_LOCATIONS'] ?? 'local').split(',')[0]?.trim()
+    const filesService = new FilesService({ schema })
+    const fileIds: Record<string, string | number> = {}
+    try {
+      for (const [name, image] of images) {
+        fileIds[name] = await filesService.uploadOne(Readable.from(image.bytes), {
+          filename_download: `${name}.${image.extension}`,
+          type: image.type,
+          storage,
+        })
+      }
+    } catch (error) {
+      await deleteFiles(Object.values(fileIds), schema)
+      throw error
+    }
+    return { item: { ...data, ...fileIds }, fileIds: Object.values(fileIds) }
   }
 
   // Returns null after sending an error response; the caller must stop.
@@ -158,8 +189,9 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
         const schema = await getSchema()
 
         let item
+        let fileIds: (string | number)[]
         try {
-          item = await uploadFileFields(itemData, collectionName, schema)
+          ({ item, fileIds } = await uploadFileFields(itemData, collectionName, schema))
         } catch (error) {
           return catchError(error, res, error instanceof FileFieldError ? error.message : 'The attached file could not be saved.')
         }
@@ -174,6 +206,7 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
         try {
           newItem = await responseService.createOne(item)
         } catch (error) {
+          await deleteFiles(fileIds, schema)
           return catchError(error, res, `Your ${collectionName} or related collection CREATE permissions must be allowed.`)
         }
 
