@@ -18,11 +18,18 @@ const IMAGE_TYPES = new Map<string, ImageType>([['image/jpeg', 'image/jpeg'], ['
 // Larger images are refused before they are decoded. 40 MP is above any phone camera or screenshot.
 export const MAX_INPUT_PIXELS = 40_000_000
 
+// Longest time sharp may spend decoding and encoding one image. A 40 MP photo takes about a second.
+export const REENCODE_TIMEOUT_SECONDS = 10
+
+// sharp stopped the image after REENCODE_TIMEOUT_SECONDS.
+export class ImageTimeoutError extends Error {}
+
 // Returns the accepted image type a MIME type stands for, or null when that type is not accepted.
 export const imageType = (mimeType: string): ImageType | null => IMAGE_TYPES.get(mimeType.trim().toLowerCase()) ?? null
 
 // Decodes the bytes as the given type and encodes the pixels again, turned upright from the EXIF orientation.
-// Throws when the bytes are not an image of that type, cannot be decoded, or have more than MAX_INPUT_PIXELS pixels.
+// Throws when the bytes are not an image of that type, cannot be decoded, or have more than MAX_INPUT_PIXELS pixels,
+// and throws an ImageTimeoutError when the work takes longer than REENCODE_TIMEOUT_SECONDS.
 export const reencodeImage = async (sharp: Sharp, bytes: Buffer, type: ImageType): Promise<CleanImage> => {
   const { format, extension, signature } = FORMATS[type]
   if (!bytes.subarray(0, signature.length).equals(signature)) {
@@ -34,6 +41,13 @@ export const reencodeImage = async (sharp: Sharp, bytes: Buffer, type: ImageType
     throw new Error(`The file was declared as ${type} but decodes as ${metadata.format ?? 'nothing'}.`)
   }
   // sharp writes no metadata unless asked to (withMetadata, keepExif, keepIccProfile...).
-  const output = await image.rotate().toFormat(format).toBuffer()
+  const output = await image.rotate().timeout({ seconds: REENCODE_TIMEOUT_SECONDS }).toFormat(format).toBuffer()
+    .catch((error: unknown) => {
+      // sharp reports it as "timeout: 82% complete".
+      if (error instanceof Error && error.message.startsWith('timeout')) {
+        throw new ImageTimeoutError(`The image took longer than ${REENCODE_TIMEOUT_SECONDS} s to re-encode (${error.message}).`)
+      }
+      throw error
+    })
   return { bytes: output, type, extension }
 }

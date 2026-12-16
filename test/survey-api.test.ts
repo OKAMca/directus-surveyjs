@@ -389,6 +389,53 @@ describe('survey-api with a file answer', () => {
     expect(created).toEqual([{ attachment: 'file-1', screenshot: 'file-2' }])
   })
 
+  // A sharp that runs the real one and records how many images it re-encodes at the same time.
+  const trackingSharp = (toBuffer?: () => Promise<Buffer>) => {
+    const counts = { running: 0, most: 0, calls: 0 }
+    const tracked = ((input: Buffer, options: sharp.SharpOptions) => {
+      const image = sharp(input, options)
+      const realToBuffer = image.toBuffer.bind(image) as () => Promise<Buffer>
+      image.toBuffer = (async () => {
+        counts.calls += 1
+        counts.running += 1
+        counts.most = Math.max(counts.most, counts.running)
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 20))
+          return await (toBuffer ?? realToBuffer)()
+        } finally {
+          counts.running -= 1
+        }
+      }) as typeof image.toBuffer
+      return image
+    }) as unknown as typeof sharp
+    vi.mocked(loadSharp).mockImplementationOnce(() => tracked)
+    return counts
+  }
+
+  it('re-encodes the images of a submission one at a time', async () => {
+    const counts = trackingSharp()
+    const { routes, uploads } = setup()
+
+    const sent = await submit(routes, { attachment: [surveyFile()], screenshot: [surveyFile('image/jpeg', jpeg)] })
+
+    expect(sent[0]?.status).toBe(201)
+    expect(uploads).toHaveLength(2)
+    expect(counts).toEqual({ running: 0, most: 1, calls: 2 })
+  })
+
+  it('refuses a file that sharp stops after the timeout, without storing any file', async () => {
+    const counts = trackingSharp(async () => { throw new Error('timeout: 82% complete') })
+    const { routes, logger, created, uploads } = setup()
+
+    const sent = await submit(routes, { attachment: [surveyFile()], screenshot: [surveyFile('image/jpeg', jpeg)] })
+
+    expect(sent).toEqual([{ status: 400, body: { details: 'This file took too long to process.' } }])
+    expect(counts.calls).toBe(1)
+    expect(uploads).toEqual([])
+    expect(created).toEqual([])
+    expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(/82% complete/) }), expect.any(String))
+  })
+
   it('deletes the stored files when the submission cannot be created', async () => {
     const error = Object.assign(new Error('invalid payload'), { status: 400 })
     const { routes, uploads, deleted } = setup(STORAGE, async () => { throw error })

@@ -1,6 +1,6 @@
 import sharp from 'sharp'
 import { describe, expect, it, vi } from 'vitest'
-import { MAX_INPUT_PIXELS, imageType, reencodeImage } from '../src/survey-api/image'
+import { ImageTimeoutError, MAX_INPUT_PIXELS, REENCODE_TIMEOUT_SECONDS, imageType, reencodeImage } from '../src/survey-api/image'
 import {
   countJpegStarts,
   html,
@@ -159,5 +159,36 @@ describe('reencodeImage', () => {
 
     expect(MAX_INPUT_PIXELS).toBe(40_000_000)
     expect(calls).toEqual([expect.objectContaining({ limitInputPixels: 40_000_000 })])
+  })
+
+  it(`gives sharp ${REENCODE_TIMEOUT_SECONDS} seconds per image`, async () => {
+    const timeouts: unknown[] = []
+    const spy = ((input: Buffer, options: sharp.SharpOptions) => {
+      const image = sharp(input, options)
+      const timeout = image.timeout.bind(image)
+      image.timeout = (value) => {
+        timeouts.push(value)
+        return timeout(value)
+      }
+      return image
+    }) as unknown as typeof sharp
+
+    await reencodeImage(spy, png, 'image/png')
+
+    expect(REENCODE_TIMEOUT_SECONDS).toBe(10)
+    expect(timeouts).toEqual([{ seconds: 10 }])
+  })
+
+  it('throws an ImageTimeoutError when sharp stops the image after the timeout', async () => {
+    const timesOut = ((input: Buffer, options: sharp.SharpOptions) => {
+      const image = sharp(input, options)
+      image.toBuffer = (async () => {
+        throw new Error('timeout: 82% complete\nVipsImage: killed for image "temp-16"')
+      }) as typeof image.toBuffer
+      return image
+    }) as unknown as typeof sharp
+
+    await expect(reencodeImage(timesOut, png, 'image/png')).rejects.toBeInstanceOf(ImageTimeoutError)
+    await expect(reencodeImage(timesOut, png, 'image/png')).rejects.toThrow(/longer than 10 s.*82% complete/s)
   })
 })

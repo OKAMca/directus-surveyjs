@@ -2,7 +2,7 @@
 import { Readable } from 'node:stream'
 import { defineEndpoint } from '@directus/extensions-sdk'
 import { isEmpty } from 'lodash'
-import { type CleanImage, imageType, reencodeImage } from './image'
+import { type CleanImage, ImageTimeoutError, imageType, reencodeImage } from './image'
 import { type Sharp, loadSharp } from './sharp'
 
 const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024
@@ -124,6 +124,7 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
       return await reencodeImage(sharp, buffer, type)
     } catch (error) {
       logger.warn(error, '[survey-api] A survey file could not be read as an image')
+      if (error instanceof ImageTimeoutError) throw new FileFieldError('This file took too long to process.')
       throw new FileFieldError('This file type is not allowed.')
     }
   }
@@ -154,9 +155,11 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
 
     const storage = fileStorage()
     const sharp = sharpModule()
-    const images = await Promise.all(
-      fileFields.map(async ([name]) => [name, await readSurveyImage(sharp, data[name] as SurveyFile[])] as const),
-    )
+    // One image at a time, so a submission with many file fields can't keep several sharp jobs busy at once.
+    const images: [string, CleanImage][] = []
+    for (const [name] of fileFields) {
+      images.push([name, await readSurveyImage(sharp, data[name] as SurveyFile[])])
+    }
 
     const filesService = new FilesService({ schema })
     const fileIdByField: Record<string, string | number> = {}
