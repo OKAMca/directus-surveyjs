@@ -28,6 +28,24 @@ const isSurveyFile = (value: unknown): value is SurveyFile => {
 const isSurveyFileList = (value: unknown): value is SurveyFile[] =>
   Array.isArray(value) && value.length > 0 && value.every(isSurveyFile)
 
+// A base64 data url: how SurveyJS sends a file question's files ({ name, type, content }) and a signature pad's drawing.
+const BASE64_DATA_URL = /^\s*data:[^,]*;base64,/i
+
+// True when a string anywhere in the value, at any depth of arrays and objects, is a base64 data url. That covers a
+// SurveyJS file answer. Text that only mentions "data:", or has a data url after other text, is not one.
+const containsDataUrl = (value: unknown) => {
+  const pending = [value]
+  while (pending.length > 0) {
+    const next = pending.pop()
+    if (typeof next === 'string') {
+      if (BASE64_DATA_URL.test(next)) return true
+    } else if (next && typeof next === 'object') {
+      for (const item of Object.values(next)) pending.push(item)
+    }
+  }
+  return false
+}
+
 // Splits a list setting the way Directus does: an array, or a comma-separated string.
 const toList = (value: unknown) => (Array.isArray(value) ? value : String(value ?? '').split(','))
   .map((item) => String(item).trim())
@@ -141,11 +159,19 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
     }
   }
 
-  // Checks every file answer on a file field first, then stores each image and puts its id in the field.
-  // Returns the item to create and the ids of the stored files.
+  // Checks every answer first: files only on file fields, and only clean images there. Then stores each image and puts
+  // its id in the field. Returns the item to create and the ids of the stored files.
   const uploadFileFields = async (data: Record<string, unknown>, collectionName: string, schema: any) => {
     const fields = Object.entries<any>(schema?.collections?.[collectionName]?.fields ?? {})
-    const fileFields = fields.filter(([name, field]) => field?.special?.includes('file') && data[name] != null)
+    const fileFieldNames = new Set(fields.filter(([, field]) => field?.special?.includes('file')).map(([name]) => name))
+
+    // Any other field would keep the file as sent, unchecked, in the database: a text or JSON field, a field that is not
+    // in the schema, or an answer nested in an object.
+    if (Object.entries(data).some(([name, value]) => !fileFieldNames.has(name) && containsDataUrl(value))) {
+      throw new FileFieldError('Files can only be sent to a file field.')
+    }
+
+    const fileFields = fields.filter(([name]) => fileFieldNames.has(name) && data[name] != null)
     if (fileFields.length === 0) return { item: data, fileIds: [] }
 
     // A file field takes a survey file answer only, never an existing file id or a nested file object.

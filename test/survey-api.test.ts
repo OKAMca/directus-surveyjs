@@ -463,15 +463,51 @@ describe('survey-api with a file answer', () => {
     expect(sent[0]?.status).toBe(status)
   })
 
-  it('leaves a file-shaped answer on a field that is not a file field untouched', async () => {
-    const { routes, created, uploads } = setup()
-    const comment = [surveyFile()]
+  describe('on a field that is not a file field', () => {
+    const dataUrl = toDataUrl('image/png', png)
 
-    const sent = await submit(routes, { comment })
+    it.each([
+      ['a survey file answer', { comment: [surveyFile()] }],
+      ['a survey file answer that is not an image', { comment: [surveyFile('text/html', html)] }],
+      ['a base64 data url', { comment: dataUrl }],
+      ['a base64 data url in capitals, after spaces', { comment: `  DATA:IMAGE/PNG;BASE64,${png.toString('base64')}` }],
+      ['a base64 data url with parameters', { comment: `data:image/png;name=a.png;base64,${png.toString('base64')}` }],
+      ['a survey file answer in a JSON field', { data: { question1: 'yes', question2: [surveyFile()] } }],
+      ['a data url deep in a JSON field', { data: { pages: [{ answers: [{ signature: dataUrl }] }] } }],
+      ['a survey file answer on a field that is not in the schema', { notes: [surveyFile()] }],
+    ])('refuses %s without creating a file or a submission', async (_label, body) => {
+      const { routes, created, uploads } = setup()
 
-    expect(sent[0]?.status).toBe(201)
-    expect(uploads).toEqual([])
-    expect(created).toEqual([{ comment }])
+      const sent = await submit(routes, { ...body, attachment: [surveyFile()] })
+
+      expect(sent).toEqual([{ status: 400, body: { details: 'Files can only be sent to a file field.' } }])
+      expect(uploads).toEqual([])
+      expect(created).toEqual([])
+    })
+
+    it('refuses a data url even when SURVEYJS_FILE_STORAGE is not set', async () => {
+      const { routes, created } = setup({})
+
+      const sent = await submit(routes, { comment: dataUrl })
+
+      expect(sent[0]?.status).toBe(400)
+      expect(created).toEqual([])
+    })
+
+    it.each([
+      ['text that mentions data:', 'data: 42 rows, see https://example.com/data:report'],
+      ['a data url after other text', `my logo: ${dataUrl}`],
+      ['a data url that is not base64', 'data:text/plain,hello'],
+      ['a content key that is not a data url', [{ name: 'a', type: 'b', content: 'data: none' }]],
+      ['numbers, booleans and null', { a: 1, b: true, c: null }],
+    ])('accepts %s', async (_label, comment) => {
+      const { routes, created } = setup()
+
+      const sent = await submit(routes, { comment })
+
+      expect(sent[0]?.status).toBe(201)
+      expect(created).toEqual([{ comment }])
+    })
   })
 
   describe('when the instance cannot store survey files', () => {
