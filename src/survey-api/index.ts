@@ -159,20 +159,20 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
     )
 
     const filesService = new FilesService({ schema })
-    const fileIds: Record<string, string | number> = {}
+    const fileIdByField: Record<string, string | number> = {}
     try {
       for (const [name, image] of images) {
-        fileIds[name] = await filesService.uploadOne(Readable.from(image.bytes), {
+        fileIdByField[name] = await filesService.uploadOne(Readable.from(image.bytes), {
           filename_download: `${name}.${image.extension}`,
           type: image.type,
           storage,
         })
       }
     } catch (error) {
-      await deleteFiles(Object.values(fileIds), schema)
+      await deleteFiles(Object.values(fileIdByField), schema)
       throw error
     }
-    return { item: { ...data, ...fileIds }, fileIds: Object.values(fileIds) }
+    return { item: { ...data, ...fileIdByField }, fileIds: Object.values(fileIdByField) }
   }
 
   // Returns null after sending an error response; the caller must stop.
