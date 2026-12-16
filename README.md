@@ -164,7 +164,7 @@ STORAGE_ATTACHMENTS_ACL=private
 SURVEYJS_FILE_STORAGE=attachments
 ```
 
-A submission with a file is refused with a `500` and the reason is logged when `SURVEYJS_FILE_STORAGE` is not set or not in `STORAGE_LOCATIONS`, or when `sharp` can't be loaded from `@directus/api`. The file never goes to the default location. Submissions without a file are not affected.
+A submission with a file is refused with a `500` and the reason is logged when `SURVEYJS_FILE_STORAGE` is not set or not in `STORAGE_LOCATIONS`, or when `sharp` can't be loaded from `@directus/api`. The extension looks for `@directus/api` from its own folder first, then from the working directory of Directus. The file never goes to the default location. Submissions without a file are not affected.
 
 ### Update Form Configuration
 
