@@ -8,7 +8,9 @@ import {
   jpegWithJfxxThumbnail,
   jpegWithOrientation6,
   png100Megapixels,
+  pngChunkTypes,
   pngWithBytesAfterZlibStream,
+  pngWithMetadataChunks,
   pngWithoutPixelData,
   svgWithScript,
   webpImage,
@@ -308,6 +310,9 @@ describe('survey-api with a file answer', () => {
     }],
     ['keeps only the main image of a JPEG with a JFXX thumbnail', 'image/jpeg', jpegWithJfxxThumbnail, async (stored: Buffer) => {
       expect(countJpegStarts(stored)).toBe(1)
+    }],
+    ['keeps only the image chunks of a PNG', 'image/png', pngWithMetadataChunks, async (stored: Buffer) => {
+      expect(pngChunkTypes(stored)).toEqual(['IHDR', 'IDAT', 'IEND'])
     }],
     ['drops bytes hidden after the zlib stream in IDAT', 'image/png', async () => pngWithBytesAfterZlibStream('HIDDEN-PAYLOAD'), async (stored: Buffer) => {
       expect(stored.includes('HIDDEN-PAYLOAD')).toBe(false)

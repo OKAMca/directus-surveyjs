@@ -1,5 +1,6 @@
 // Turns the bytes of a survey file answer into a new JPEG or PNG made from its pixels only. Nothing else from the
-// input survives: no EXIF, GPS, XMP, ICC profile, comment, text chunk, embedded thumbnail or trailing bytes.
+// input survives: no EXIF, GPS, XMP, ICC profile, comment, text chunk, print density, embedded thumbnail or trailing
+// bytes.
 import type { Sharp } from './sharp'
 
 export type ImageType = 'image/jpeg' | 'image/png'
@@ -10,6 +11,24 @@ export type CleanImage = { bytes: Buffer, type: ImageType, extension: 'jpg' | 'p
 const FORMATS: Record<ImageType, { format: 'jpeg' | 'png', extension: CleanImage['extension'], signature: Buffer }> = {
   'image/jpeg': { format: 'jpeg', extension: 'jpg', signature: Buffer.from([0xff, 0xd8, 0xff]) },
   'image/png': { format: 'png', extension: 'png', signature: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) },
+}
+
+// The PNG chunks kept in the output: the ones needed to show the pixels. sharp always writes a pHYs chunk (the print
+// density, copied from the input), which is dropped with any other chunk.
+const PNG_IMAGE_CHUNKS = new Set(['IHDR', 'PLTE', 'tRNS', 'IDAT', 'IEND'])
+
+// Returns the PNG made by sharp with only the PNG_IMAGE_CHUNKS. Each chunk is length, type, data, CRC.
+export const keepPngImageChunks = (png: Buffer): Buffer => {
+  const kept = [png.subarray(0, 8)]
+  let offset = 8
+  while (offset < png.length) {
+    if (offset + 12 > png.length) throw new Error('The re-encoded PNG ends inside a chunk.')
+    const end = offset + 12 + png.readUInt32BE(offset)
+    if (end > png.length) throw new Error('The re-encoded PNG ends inside a chunk.')
+    if (PNG_IMAGE_CHUNKS.has(png.toString('latin1', offset + 4, offset + 8))) kept.push(png.subarray(offset, end))
+    offset = end
+  }
+  return Buffer.concat(kept)
 }
 
 // Browsers report image/jpg for some JPEG files.
@@ -49,5 +68,5 @@ export const reencodeImage = async (sharp: Sharp, bytes: Buffer, type: ImageType
       }
       throw error
     })
-  return { bytes: output, type, extension }
+  return { bytes: format === 'png' ? keepPngImageChunks(output) : output, type, extension }
 }

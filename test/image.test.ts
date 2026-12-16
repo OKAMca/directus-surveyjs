@@ -1,6 +1,6 @@
 import sharp from 'sharp'
 import { describe, expect, it, vi } from 'vitest'
-import { ImageTimeoutError, MAX_INPUT_PIXELS, REENCODE_TIMEOUT_SECONDS, imageType, reencodeImage } from '../src/survey-api/image'
+import { ImageTimeoutError, MAX_INPUT_PIXELS, REENCODE_TIMEOUT_SECONDS, imageType, keepPngImageChunks, reencodeImage } from '../src/survey-api/image'
 import {
   countJpegStarts,
   html,
@@ -8,7 +8,10 @@ import {
   jpegWithJfxxThumbnail,
   jpegWithOrientation6,
   png100Megapixels,
+  pngChunk,
+  pngChunkTypes,
   pngWithBytesAfterZlibStream,
+  pngWithMetadataChunks,
   pngWithoutPixelData,
   solid,
   svgWithScript,
@@ -87,6 +90,33 @@ describe('reencodeImage', () => {
     expect(contains(result.bytes, 'JFXX')).toBe(false)
     const metadata = await sharp(result.bytes).metadata()
     expect([metadata.width, metadata.height]).toEqual([16, 16])
+  })
+
+  it('keeps only the image chunks of a PNG, dropping its print density and text', async () => {
+    const input = await pngWithMetadataChunks()
+    expect(pngChunkTypes(input)).toEqual(['IHDR', 'tEXt', 'zTXt', 'iTXt', 'iCCP', 'pHYs', 'eXIf', 'IDAT', 'IEND'])
+    expect((await sharp(input).metadata()).density).toBe(300)
+
+    const result = await reencodeImage(sharp, input, 'image/png')
+
+    expect(pngChunkTypes(result.bytes)).toEqual(['IHDR', 'IDAT', 'IEND'])
+    const metadata = await sharp(result.bytes).metadata()
+    // With no pHYs chunk, sharp reads the PNG default of 72 dpi.
+    expect(metadata.density).toBe(72)
+    expect([metadata.width, metadata.height]).toEqual([4, 4])
+    expect(await sharp(result.bytes).raw().toBuffer()).toEqual(await sharp(input).raw().toBuffer())
+  })
+
+  it('keeps the palette and transparency chunks of a palette PNG', () => {
+    const chunk = (type: string) => pngChunk(type, Buffer.from([1, 2, 3]))
+    const signature = png.subarray(0, 8)
+    const input = Buffer.concat([signature, ...['IHDR', 'PLTE', 'tRNS', 'pHYs', 'IDAT', 'tIME', 'IEND'].map(chunk)])
+
+    expect(pngChunkTypes(keepPngImageChunks(input))).toEqual(['IHDR', 'PLTE', 'tRNS', 'IDAT', 'IEND'])
+  })
+
+  it('refuses a PNG that ends inside a chunk', () => {
+    expect(() => keepPngImageChunks(png.subarray(0, png.length - 4))).toThrow(/ends inside a chunk/)
   })
 
   it('drops bytes hidden after the zlib stream in IDAT', async () => {

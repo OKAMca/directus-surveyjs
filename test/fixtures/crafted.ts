@@ -63,6 +63,28 @@ export const jpegWithJfxxThumbnail = async () => {
   return Buffer.concat([image.subarray(0, 2), Buffer.from([0xff, 0xe0]), length, body, image.subarray(2)])
 }
 
+// The type of each chunk of a PNG, in order.
+export const pngChunkTypes = (png: Buffer) => {
+  const types: string[] = []
+  for (let offset = 8; offset + 12 <= png.length; offset += 12 + png.readUInt32BE(offset)) {
+    types.push(png.toString('latin1', offset + 4, offset + 8))
+  }
+  return types
+}
+
+// A 4x4 PNG at 300 dpi with every kind of metadata chunk: iCCP, pHYs and eXIf written by sharp, then tEXt, zTXt and
+// iTXt added after IHDR.
+export const pngWithMetadataChunks = async () => {
+  const input = await solid(4, 4, '#0a78c8').png().withMetadata({ density: 300 }).toBuffer()
+  const ihdrEnd = 8 + 12 + input.readUInt32BE(8)
+  const text = [
+    pngChunk('tEXt', Buffer.from('Comment\0tEXt-secret', 'latin1')),
+    pngChunk('zTXt', Buffer.concat([Buffer.from('Comment\0\0', 'latin1'), deflateSync('zTXt-secret')])),
+    pngChunk('iTXt', Buffer.from('Comment\0\0\0en\0\0iTXt-secret', 'latin1')),
+  ]
+  return Buffer.concat([input.subarray(0, ihdrEnd), ...text, input.subarray(ihdrEnd)])
+}
+
 export const webpImage = () => solid(4, 4, '#000000').webp().toBuffer()
 
 export const svgWithScript = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><script>alert(1)</script></svg>')
