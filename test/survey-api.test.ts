@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import endpoint from '../src/survey-api/index'
 import { loadSharp } from '../src/survey-api/sharp'
 import {
+  JPEG_WITH_ORIENTATION_6_UPRIGHT,
   countJpegStarts,
   jpegWithIccProfile,
   jpegWithJfxxThumbnail,
@@ -12,6 +13,7 @@ import {
   pngWithBytesAfterZlibStream,
   pngWithMetadataChunks,
   pngWithoutPixelData,
+  quadrantColours,
   svgWithScript,
   webpImage,
 } from './fixtures/crafted'
@@ -304,6 +306,7 @@ describe('survey-api with a file answer', () => {
     ['turns a JPEG with EXIF orientation 6 upright', 'image/jpeg', jpegWithOrientation6, async (stored: Buffer) => {
       const metadata = await sharp(stored).metadata()
       expect([metadata.width, metadata.height, metadata.orientation]).toEqual([20, 40, undefined])
+      expect(await quadrantColours(stored)).toEqual(JPEG_WITH_ORIENTATION_6_UPRIGHT)
     }],
     ['drops an ICC profile', 'image/jpeg', jpegWithIccProfile, async (stored: Buffer) => {
       expect((await sharp(stored).metadata()).icc).toBeUndefined()

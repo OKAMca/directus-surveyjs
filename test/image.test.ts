@@ -2,6 +2,8 @@ import sharp from 'sharp'
 import { describe, expect, it, vi } from 'vitest'
 import { ImageTimeoutError, MAX_INPUT_PIXELS, REENCODE_TIMEOUT_SECONDS, imageType, keepPngImageChunks, reencodeImage } from '../src/survey-api/image'
 import {
+  JPEG_WITH_ORIENTATION_6_STORED,
+  JPEG_WITH_ORIENTATION_6_UPRIGHT,
   countJpegStarts,
   html,
   jpegWithIccProfile,
@@ -13,6 +15,7 @@ import {
   pngWithBytesAfterZlibStream,
   pngWithMetadataChunks,
   pngWithoutPixelData,
+  quadrantColours,
   solid,
   svgWithScript,
 } from './fixtures/crafted'
@@ -62,12 +65,14 @@ describe('reencodeImage', () => {
   it('turns a JPEG with EXIF orientation 6 upright', async () => {
     const input = await jpegWithOrientation6()
     expect((await sharp(input).metadata()).orientation).toBe(6)
+    expect(await quadrantColours(input)).toEqual(JPEG_WITH_ORIENTATION_6_STORED)
 
     const result = await reencodeImage(sharp, input, 'image/jpeg')
 
     const metadata = await sharp(result.bytes).metadata()
     expect([metadata.width, metadata.height]).toEqual([20, 40])
     expect(metadata.orientation).toBeUndefined()
+    expect(await quadrantColours(result.bytes)).toEqual(JPEG_WITH_ORIENTATION_6_UPRIGHT)
   })
 
   it('drops an ICC profile', async () => {

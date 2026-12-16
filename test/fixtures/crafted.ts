@@ -46,8 +46,38 @@ export const png100Megapixels = () => {
 export const solid = (width: number, height: number, background: string) =>
   sharp({ create: { width, height, channels: 3, background } })
 
-// A 40x20 JPEG whose EXIF says to turn it 90° clockwise (orientation 6), so it shows as 20x40.
-export const jpegWithOrientation6 = () => solid(40, 20, '#0a78c8').jpeg().withMetadata({ orientation: 6 }).toBuffer()
+const COLOURS = { red: [255, 0, 0], green: [0, 255, 0], blue: [0, 0, 255], white: [255, 255, 255] } as const
+type Colour = keyof typeof COLOURS
+type Quadrants = { topLeft: Colour, topRight: Colour, bottomLeft: Colour, bottomRight: Colour }
+
+// The colour of the pixel at the centre of each quarter of the image, as stored: sharp does not apply the EXIF
+// orientation unless asked to.
+export const quadrantColours = async (bytes: Buffer): Promise<Quadrants> => {
+  const { data, info } = await sharp(bytes).removeAlpha().raw().toBuffer({ resolveWithObject: true })
+  const at = (x: number, y: number): Colour => {
+    const offset = (Math.floor(y * info.height) * info.width + Math.floor(x * info.width)) * info.channels
+    const pixel = [data[offset]!, data[offset + 1]!, data[offset + 2]!]
+    const distance = (colour: Colour) => COLOURS[colour].reduce((sum, value, index) => sum + (value - pixel[index]!) ** 2, 0)
+    return (Object.keys(COLOURS) as Colour[]).reduce((best, colour) => (distance(colour) < distance(best) ? colour : best))
+  }
+  return { topLeft: at(0.25, 0.25), topRight: at(0.75, 0.25), bottomLeft: at(0.25, 0.75), bottomRight: at(0.75, 0.75) }
+}
+
+// A 40x20 JPEG with a different colour in each quarter, whose EXIF says to turn it 90° clockwise (orientation 6), so
+// it shows as 20x40. Turned the right way, each colour lands in a known quarter; any other turn or flip moves them.
+export const JPEG_WITH_ORIENTATION_6_STORED: Quadrants = { topLeft: 'red', topRight: 'green', bottomLeft: 'blue', bottomRight: 'white' }
+export const JPEG_WITH_ORIENTATION_6_UPRIGHT: Quadrants = { topLeft: 'blue', topRight: 'red', bottomLeft: 'white', bottomRight: 'green' }
+export const jpegWithOrientation6 = () => {
+  const [width, height] = [40, 20]
+  const pixels = Buffer.alloc(width * height * 3)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const quadrant = `${y < height / 2 ? 'top' : 'bottom'}${x < width / 2 ? 'Left' : 'Right'}` as keyof Quadrants
+      pixels.set(COLOURS[JPEG_WITH_ORIENTATION_6_STORED[quadrant]], (y * width + x) * 3)
+    }
+  }
+  return sharp(pixels, { raw: { width, height, channels: 3 } }).jpeg({ quality: 95 }).withMetadata({ orientation: 6 }).toBuffer()
+}
 
 // A JPEG carrying a Display P3 ICC profile.
 export const jpegWithIccProfile = () => solid(16, 16, '#0a78c8').jpeg().withIccProfile('p3').toBuffer()
