@@ -187,6 +187,8 @@ export default defineEndpoint((router, { services, getSchema, logger, env }) => 
       images.push([name, await readSurveyImage(sharp, data[name] as SurveyFile[])])
     }
 
+    // Known gaps, see the README: the files are stored before Directus checks the create permission on the submission,
+    // and a file whose upload fails after the write (in the stat that follows) has no id here, so it can't be deleted.
     const filesService = new FilesService({ schema })
     const fileIdByField: Record<string, string | number> = {}
     try {

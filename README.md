@@ -153,6 +153,11 @@ A SurveyJS file question sends its answer as a list of `{ name, type, content }`
 - **Files go to file fields only**: any other field (text, JSON, a field not in the schema) that holds a base64 data url (`data:<type>;base64,...`) gets a `400`, at any depth inside an object or a list. That covers a SurveyJS file answer sent to the wrong field and a `signaturepad` answer: a signature can't be stored in a text or JSON field. Text that only mentions `data:`, that has a data url after other text, or a data url that is not base64 (`data:text/plain,hello`) is accepted as text.
 - **All or nothing**: every file field is checked before any file is stored, and the stored files are deleted when the submission can't be created.
 
+Two known gaps:
+
+- The files are stored before Directus checks that the caller may create the submission. A caller without create permission still gets the error and the files are deleted, but they were written first.
+- When the storage fails while Directus reads back a file it has just written (the stat after the write), the upload fails without returning an id, so the extension can't delete that file. It can stay in the storage location as an orphan.
+
 Anyone who can submit the form can upload a file, so the files go to a storage location of their own, named by `SURVEYJS_FILE_STORAGE`. It must be one of `STORAGE_LOCATIONS`. Keep that location private: a private bucket (ACL `private`), and a filter on `storage` in every `directus_files` read permission except the one for the staff who handle the submissions, such as `{"storage": {"_neq": "attachments"}}`.
 
 ```env
