@@ -142,6 +142,35 @@ Example: `https://directus-domain-example/survey-api/form-config-create`
   - **Body**: The data from the form.
   - **Headers**: `{'Content-Type': 'application/json'}`
 
+#### File answers
+
+A SurveyJS file question sends its answer as a list of `{ name, type, content }` objects, with the file as a base64 data url. When the answer goes to a file field of the submission collection (a many-to-one to `directus_files`), the endpoint stores the file and puts its id in the field. The file is stored without the caller's permissions, so the role that submits the form needs no access to `directus_files`.
+
+- **Images only**: JPEG and PNG. The data url type and the SurveyJS `type` must both match the decoded image. Anything else gets a `400`: WebP, SVG, HTML, video, an existing file id or a nested file object.
+- **Re-encoded**: the image is decoded and encoded again with the `sharp` that Directus depends on, turned upright. Metadata (EXIF, GPS, ICC profile, comments, print density), embedded thumbnails and extra bytes are not kept: a stored PNG has only its `IHDR`, `PLTE`, `tRNS`, `IDAT` and `IEND` chunks. Images over 40 megapixels are refused. Images are re-encoded one at a time, and an image that takes more than 10 seconds is refused with a `400`.
+- **One file per field**, named after the field (`attachment.jpg`). The visitor's file name is not kept.
+- **Size**: the limit follows `MAX_PAYLOAD_SIZE`. The file travels as base64 inside the JSON body, so it can be about three quarters of that size.
+- **Files go to file fields only**: any other field (text, JSON, a field not in the schema) that holds a base64 data url (`data:<type>;base64,...`) gets a `400`, at any depth inside an object or a list. That covers a SurveyJS file answer sent to the wrong field and a `signaturepad` answer: a signature can't be stored in a text or JSON field. Text that only mentions `data:`, that has a data url after other text, or a data url that is not base64 (`data:text/plain,hello`) is accepted as text.
+- **All or nothing**: every file field is checked before any file is stored, and the stored files are deleted when the submission can't be created.
+
+Two known gaps:
+
+- The files are stored before Directus checks that the caller may create the submission. A caller without create permission still gets the error and the files are deleted, but they were written first.
+- When the storage fails while Directus reads back a file it has just written (the stat after the write), the upload fails without returning an id, so the extension can't delete that file. It can stay in the storage location as an orphan.
+
+Anyone who can submit the form can upload a file, so the files go to a storage location of their own, named by `SURVEYJS_FILE_STORAGE`. It must be one of `STORAGE_LOCATIONS`. Keep that location private: a private bucket (ACL `private`), and a filter on `storage` in every `directus_files` read permission except the one for the staff who handle the submissions, such as `{"storage": {"_neq": "attachments"}}`.
+
+```env
+STORAGE_LOCATIONS=local,attachments
+STORAGE_ATTACHMENTS_DRIVER=s3
+STORAGE_ATTACHMENTS_BUCKET=my-private-bucket
+STORAGE_ATTACHMENTS_ACL=private
+# and the location's other STORAGE_ATTACHMENTS_* settings
+SURVEYJS_FILE_STORAGE=attachments
+```
+
+A submission with a file is refused with a `500` and the reason is logged when `SURVEYJS_FILE_STORAGE` is not set or not in `STORAGE_LOCATIONS`, or when `sharp` can't be loaded from `@directus/api`. The extension looks for `@directus/api` from its own folder first, then from the working directory of Directus. The file never goes to the default location. Submissions without a file are not affected.
+
 ### Update Form Configuration
 
 - **Endpoint**: `PATCH /form-config-update/:formConfigId`
