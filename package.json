@@ -69,6 +69,7 @@
 		"js-yaml": "4.3.2",
 		"lodash-es": "4.18.1",
 		"nanoid@5": "5.1.16",
+		"semver@7": "7.8.6",
 		"serialize-javascript": "7.1.4",
 		"terser@5": "5.51.3",
 		"vite": "8.3.7",
